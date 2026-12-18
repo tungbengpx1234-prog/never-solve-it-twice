@@ -3,6 +3,9 @@
 **ContextCon: Remember Everything** (YugabyteDB Meko Hackathon) · **Theme 02: Agentic Support**  
 Built for **Grand Prize** & **Best Use of Shared Memory** by **Tung Luu**.
 
+**Live demo:** https://never-solve-it-twice.tungbengpx1.workers.dev/  
+**Health:** https://never-solve-it-twice.tungbengpx1.workers.dev/api/health
+
 Most AI support agents start from zero every session. When one agent resolves an incident, that knowledge dies in a single chat thread. **Never Solve It Twice** connects **3 specialized support agents** (`triage-agent`, `billing-agent`, `infra-agent`) to **one governed Meko Collective Memory datapack** over Streamable HTTP MCP — with a human-in-the-loop promotion gate, versioned fix superseding, full decision traces, and a live Meko MCP call inspector.
 
 ---
