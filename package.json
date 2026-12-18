@@ -1,0 +1,24 @@
+{
+  "name": "never-solve-it-twice",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Multi-agent support desk with Meko Collective Shared Memory for ContextCon: Remember Everything.",
+  "license": "MIT",
+  "scripts": {
+    "dev": "wrangler dev",
+    "dev:web": "vite",
+    "build:web": "vite build",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "build": "npm run typecheck && npm run build:web",
+    "db:migrate:local": "wrangler d1 migrations apply never-solve-it-twice --local",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "deploy": "npm run build && wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20251216.0",
+    "typescript": "^5.9.3",
+    "vite": "^6.4.1",
+    "wrangler": "^4.54.0"
+  }
+}
