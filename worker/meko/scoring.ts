@@ -93,10 +93,14 @@ export function computeHybridScore(params: {
   const rawSim = Math.min(0.99, Number((0.45 * keywordScore + 0.55 * semanticScore).toFixed(3)));
 
   // Entity/incident-class alignment boost (mirrors Meko's entity-aware hybrid reranking)
-  const classBoost =
-    params.queryIncidentClass && params.queryIncidentClass === params.docIncidentClass ? 0.22 : 0;
+  const classesKnown = Boolean(params.queryIncidentClass && params.docIncidentClass);
+  const sameClass = classesKnown && params.queryIncidentClass === params.docIncidentClass;
+  const classBoost = sameClass ? 0.22 : 0;
+  // Different incident classes must not cross-hit on generic overlap (e.g. "timeout"):
+  // a webhook-duplicate ticket previously matched the 3DS memory at 0.73.
+  const classMismatchPenalty = classesKnown && !sameClass ? 0.3 : 0;
 
-  const combined = Math.min(0.98, Number((rawSim * 0.85 + classBoost).toFixed(3)));
+  const combined = Math.min(0.98, Number(Math.max(0, rawSim * 0.85 + classBoost - classMismatchPenalty).toFixed(3)));
 
   return {
     score: combined,
