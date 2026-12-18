@@ -7,6 +7,32 @@ import type {
 import { LocalD1MekoEngine, formatStructuredMemoryText, type MekoEngine } from "./local-d1.ts";
 import { MekoMcpProtocolClient } from "./protocol.ts";
 
+export function extractAddedMemoryId(res: Record<string, unknown>): string | null {
+  if (typeof res.memory_id === "string") return res.memory_id;
+  if (typeof res.id === "string") return res.id;
+  const results = res.results;
+  if (Array.isArray(results) && results.length > 0) {
+    const first = results[0] as Record<string, unknown>;
+    if (first && typeof first.id === "string") return first.id;
+  }
+  return null;
+}
+
+/**
+ * Some Meko Cloud tools report failures as HTTP 200 with isError=false and a
+ * JSON body like {"error": "not_found", ...}. Surface those as real errors so
+ * the MCP Call Log never records a failed cloud call as a success.
+ */
+export function assertNoToolError(tool: string, res: unknown): void {
+  if (res && typeof res === "object" && !Array.isArray(res)) {
+    const err = (res as Record<string, unknown>).error;
+    if (typeof err === "string" && err.length > 0) {
+      const detail = (res as Record<string, unknown>).detail;
+      throw new Error(`Meko Cloud ${tool} failed: ${err}${typeof detail === "string" ? ` (${detail})` : ""}`);
+    }
+  }
+}
+
 /**
  * Live Meko Cloud MCP Provider.
  *
@@ -50,8 +76,10 @@ export class MekoCloudEngine implements MekoEngine {
       session_id: args.session_id,
       datapack_id: this.datapackId,
       title: args.title,
-      metadata: args.metadata ?? {},
+      // Live Meko Cloud validates `metadata` as a JSON *string*, not an object.
+      metadata: JSON.stringify(args.metadata ?? {}),
     })) as Record<string, unknown>;
+    assertNoToolError("conversation_create", res);
 
     const convId = String(res.conversation_id ?? res.id ?? `conv_${crypto.randomUUID().slice(0, 12)}`);
     return {
@@ -75,6 +103,7 @@ export class MekoCloudEngine implements MekoEngine {
       agent_id: args.agent_id,
       limit: args.limit ?? 8,
     })) as Record<string, unknown>;
+    assertNoToolError("memory_search", cloudRes);
 
     // Merge cloud similarity scores with structured D1 mirror metadata when available
     const localRes = await this.mirror.memorySearch(args);
@@ -112,6 +141,7 @@ export class MekoCloudEngine implements MekoEngine {
       agent_id: args.agent_id,
       limit: args.limit ?? 8,
     })) as Record<string, unknown>;
+    assertNoToolError("context_search", cloudRes);
 
     const localRes = await this.mirror.contextSearch(args);
     const matchQuality = (cloudRes.match_quality as ContextSearchResult["match_quality"]) ?? localRes.match_quality;
@@ -157,7 +187,7 @@ export class MekoCloudEngine implements MekoEngine {
       conversation_id: args.conversation_id,
       datapack_id: this.datapackId,
       agent_id: args.agent_id,
-      metadata: {
+      metadata: JSON.stringify({
         incident_class: args.incident_class,
         title: args.title,
         tags: args.tags,
@@ -165,12 +195,16 @@ export class MekoCloudEngine implements MekoEngine {
         source_ticket_id: args.source_ticket_id,
         version,
         supersedes_memory_id: args.supersedes_memory_id ?? null,
-      },
+      }),
     })) as Record<string, unknown>;
+    assertNoToolError("memory_add", cloudRes);
 
-    const mirrored = await this.mirror.memoryAdd(args);
-    const cloudId = String(cloudRes.memory_id ?? cloudRes.id ?? mirrored.memory_id);
-    return { memory_id: cloudId, memory: { ...mirrored.memory, memory_id: cloudId } };
+    // Live memory_add returns { results: [{ id, memory, event: "ADD" }] }.
+    const cloudId = extractAddedMemoryId(cloudRes);
+    // Mirror under the real Meko Cloud memory UUID so later memory_promote /
+    // memory_update calls address the actual cloud memory.
+    const mirrored = await this.mirror.memoryAdd({ ...args, memory_id: cloudId ?? undefined });
+    return mirrored;
   }
 
   async memoryPromote(args: {
@@ -178,12 +212,13 @@ export class MekoCloudEngine implements MekoEngine {
     agent_id: AgentId;
     memory_ids: string[];
   }): Promise<{ promoted_ids: string[]; destination: "collective_memory" }> {
-    await this.mcp.callTool("memory_promote", {
+    const cloudResult = await this.mcp.callTool("memory_promote", {
       conversation_id: args.conversation_id,
       datapack_id: this.datapackId,
       agent_id: args.agent_id,
       memory_ids: args.memory_ids,
     });
+    assertNoToolError("memory_promote", cloudResult);
     return this.mirror.memoryPromote(args);
   }
 
@@ -197,13 +232,20 @@ export class MekoCloudEngine implements MekoEngine {
     text?: string;
   }): Promise<{ memory_id: string; status: string }> {
     const updated = await this.mirror.memoryUpdate(args);
-    await this.mcp.callTool("memory_update", {
+    const cloudRes = (await this.mcp.callTool("memory_update", {
       memory_id: args.memory_id,
       text: args.text ?? `[STATUS: ${args.status.toUpperCase()}] Superseded by ${args.superseded_by_memory_id ?? "newer_version"}: ${args.supersede_reason ?? "updated fix"}`,
       conversation_id: args.conversation_id,
       datapack_id: this.datapackId,
       agent_id: args.agent_id,
-    });
+    })) as Record<string, unknown>;
+    // Meko Cloud (as of MCP server 3.2.4) refuses to mutate memories that were
+    // promoted to collective memory ("memory_is_promoted", MEKO-220). The D1
+    // mirror remains the source of truth for superseded status.
+    if (cloudRes && typeof cloudRes === "object" && cloudRes.error === "memory_is_promoted") {
+      return { ...updated, cloud_update: "skipped_promoted_immutable" } as typeof updated;
+    }
+    assertNoToolError("memory_update", cloudRes);
     return updated;
   }
 
@@ -213,7 +255,7 @@ export class MekoCloudEngine implements MekoEngine {
     promoted_only?: boolean;
   }): Promise<{ memories: SharedMemoryRecord[]; total: number }> {
     if (args.conversation_id) {
-      await this.mcp.callTool("memory_get_all", {
+      const cloudResult = await this.mcp.callTool("memory_get_all", {
         conversation_id: args.conversation_id,
         datapack_id: this.datapackId,
         agent_id: args.agent_id ?? "triage-agent",
@@ -221,6 +263,7 @@ export class MekoCloudEngine implements MekoEngine {
         page: 1,
         page_size: 50,
       });
+      assertNoToolError("memory_get_all", cloudResult);
     }
     return this.mirror.memoryGetAll(args);
   }
@@ -234,16 +277,38 @@ export class MekoCloudEngine implements MekoEngine {
     plan: string[];
     metadata?: Record<string, unknown>;
   }): Promise<{ message_id: string; conversation_id: string }> {
-    const res = (await this.mcp.callTool("conversation_add_message", {
+    const buildArgs = (agentId: string, actingAgent?: string): Record<string, unknown> => ({
       conversation_id: args.conversation_id,
       datapack_id: this.datapackId,
-      agent_id: args.agent_id,
+      agent_id: agentId,
       input: args.input,
       output: args.output,
       reasoning: args.reasoning,
       plan: args.plan,
-      metadata: args.metadata ?? {},
-    })) as Record<string, unknown>;
+      metadata: JSON.stringify({
+        ...(args.metadata ?? {}),
+        ...(actingAgent ? { acting_agent_id: actingAgent } : {}),
+      }),
+    });
+    // Live Meko Cloud reports agent_id_mismatch as HTTP 200 with an {error} body.
+    let res = (await this.mcp.callTool(
+      "conversation_add_message",
+      buildArgs(args.agent_id)
+    )) as Record<string, unknown>;
+    if (res && typeof res === "object" && res.error === "agent_id_mismatch") {
+      // Only the agent that opened a conversation may append to it. Tickets are
+      // opened by triage-agent, so re-send as the conversation owner and record the
+      // specialist that actually produced the turn in metadata.
+      const detail = typeof res.detail === "string" ? res.detail : "";
+      const owner = detail.match(/belongs to agent '([^']+)'/)?.[1];
+      if (owner) {
+        res = (await this.mcp.callTool(
+          "conversation_add_message",
+          buildArgs(owner, args.agent_id)
+        )) as Record<string, unknown>;
+      }
+    }
+    assertNoToolError("conversation_add_message", res);
     return {
       message_id: String(res.message_id ?? res.id ?? `msg_${crypto.randomUUID().slice(0, 10)}`),
       conversation_id: args.conversation_id,
@@ -259,7 +324,7 @@ export class MekoCloudEngine implements MekoEngine {
     model: string;
   }): Promise<{ tracked: boolean; total_tokens: number }> {
     const total = args.input_tokens + args.output_tokens;
-    await this.mcp.callTool("track_token_usage", {
+    const cloudResult = await this.mcp.callTool("track_token_usage", {
       conversation_id: args.conversation_id,
       datapack_id: this.datapackId,
       name: args.name,
@@ -268,6 +333,7 @@ export class MekoCloudEngine implements MekoEngine {
       total_tokens: total,
       model: args.model,
     });
+    assertNoToolError("track_token_usage", cloudResult);
     return { tracked: true, total_tokens: total };
   }
 
@@ -287,6 +353,7 @@ export class MekoCloudEngine implements MekoEngine {
       datapack_id: this.datapackId,
       agent_id: args.agent_id,
     })) as Record<string, unknown>;
+    assertNoToolError("artifact_put", res);
     const local = await this.mirror.artifactPut(args);
     return {
       content_hash: String(res.content_hash ?? local.content_hash),
@@ -304,11 +371,12 @@ export class MekoCloudEngine implements MekoEngine {
     todos: Array<{ id: string; kind: string; summary: string }>;
   }> {
     if (args.conversation_id) {
-      await this.mcp.callTool("selflearning_status", {
+      const cloudResult = await this.mcp.callTool("selflearning_status", {
         datapack_id: this.datapackId,
         conversation_id: args.conversation_id,
         last: "14d",
       });
+      assertNoToolError("selflearning_status", cloudResult);
     }
     return this.mirror.selflearningStatus();
   }

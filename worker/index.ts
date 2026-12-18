@@ -10,7 +10,7 @@ import {
   supersedeMemory,
 } from "./agents/engine.ts";
 import { DEMO_SCENARIOS } from "./agents/scenarios.ts";
-import { createMekoService } from "./meko/index.ts";
+import { createMekoService, safeParseJson } from "./meko/index.ts";
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -166,8 +166,8 @@ export async function handleApiRequest(request: Request, env: Env): Promise<Resp
         agent_id: String(r.agent_id),
         conversation_id: r.conversation_id ? String(r.conversation_id) : null,
         datapack_id: r.datapack_id ? String(r.datapack_id) : null,
-        request: JSON.parse(String(r.request_json || "{}")) as Record<string, unknown>,
-        response: JSON.parse(String(r.response_json || "{}")) as Record<string, unknown>,
+        request: safeParseJson(String(r.request_json || "{}")),
+        response: safeParseJson(String(r.response_json || "{}")),
         is_error: Number(r.is_error ?? 0) === 1,
         latency_ms: Number(r.latency_ms ?? 0),
         created_at: String(r.created_at),

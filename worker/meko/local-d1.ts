@@ -369,8 +369,10 @@ export class LocalD1MekoEngine implements MekoEngine {
     source_ticket_id: string;
     version?: number;
     supersedes_memory_id?: string | null;
+    /** Optional explicit id (used by the cloud engine to mirror the Meko Cloud memory UUID). */
+    memory_id?: string;
   }): Promise<{ memory_id: string; memory: SharedMemoryRecord }> {
-    const memoryId = `mem_${crypto.randomUUID().slice(0, 12)}`;
+    const memoryId = args.memory_id ?? `mem_${crypto.randomUUID().slice(0, 12)}`;
     const version = args.version ?? 1;
     const now = new Date().toISOString();
     const rawText = formatStructuredMemoryText({

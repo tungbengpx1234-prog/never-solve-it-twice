@@ -3,6 +3,21 @@ import type { Env } from "../env.ts";
 import { MekoCloudEngine } from "./cloud.ts";
 import { LocalD1MekoEngine, type MekoEngine } from "./local-d1.ts";
 
+/** Keep logged JSON valid: oversized responses are stored as a preview wrapper instead of a cut string. */
+export function truncateJsonForLog(value: unknown, max = 4000): string {
+  const text = JSON.stringify(value ?? {});
+  if (text.length <= max) return text;
+  return JSON.stringify({ truncated: true, original_length: text.length, preview: text.slice(0, max - 120) });
+}
+
+export function safeParseJson(text: string): Record<string, unknown> {
+  try {
+    return JSON.parse(text || "{}") as Record<string, unknown>;
+  } catch {
+    return { unparsable: true, preview: text.slice(0, 4000) };
+  }
+}
+
 /**
  * LoggedMekoService wraps any MekoEngine (MekoCloudEngine or LocalD1MekoEngine)
  * and persists every MCP tool call to meko_mcp_logs so judges can inspect
@@ -49,7 +64,7 @@ export class LoggedMekoService implements MekoEngine {
           conversationId,
           this.datapackId,
           JSON.stringify(requestArgs),
-          JSON.stringify(result).slice(0, 4000),
+          truncateJsonForLog(result),
           latency,
           new Date().toISOString()
         )
