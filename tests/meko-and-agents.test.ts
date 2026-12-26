@@ -719,3 +719,112 @@ test("Memory hit rate reports numerator/denominator and is never labeled escalat
   assert.equal(auditRes.data.markdown.includes("Escalation Drop"), false);
   assert.equal(auditRes.data.markdown.includes("50%"), false);
 });
+
+test("Approved diagnostic text 'Saved 275 tokens' survives approve -> cross-agent recall -> GET detail, while legacy demo templates are still sanitized", async () => {
+  const { db, sqlite } = createInMemoryD1();
+  const env = makeEnv(db);
+  const diagnostic = "Saved 275 tokens";
+  const verifiedResolution = `Enable async 3DS2 polling (25s window) on gateway-eu-west v2.14. Customer log line: ${diagnostic} per checkout after the change.`;
+
+  // 1. Cold incident -> billing-agent MISS
+  const cold = await apiJson<{ ticket: { id: string; memory_hit: boolean; status: string } }>(env, "/api/tickets", "POST", {
+    title: "EU Visa/Mastercard checkout failing with 3DS timeout",
+    description: "Customers in Germany get HTTP 504 during PSD2 3DS2 issuer verification.",
+    channel: "web-chat",
+    force_agent: "billing-agent",
+  });
+  assert.equal(cold.status, 201);
+  assert.equal(cold.data.ticket.memory_hit, false);
+
+  // 2. Operator approves with a verified resolution that legitimately contains "Saved 275 tokens"
+  const approved = await apiJson<{ ticket: { id: string; status: string; final_response: string }; memory_id: string }>(
+    env,
+    `/api/tickets/${cold.data.ticket.id}/approve`,
+    "POST",
+    {
+      root_cause: "EU ACS challenge exceeded 8s synchronous gateway timeout.",
+      verified_resolution: verifiedResolution,
+      guardrails: "Never retry 504 authorization without checking payment_intent status.",
+      approved_by: "tung-oncall@acme.dev",
+    }
+  );
+  assert.equal(approved.status, 200);
+  assert.equal(approved.data.ticket.status, "resolved_human_approved");
+  assert.ok(approved.data.ticket.final_response.includes(diagnostic), "approve response must keep operator diagnostic text");
+
+  const approvedDetail = await apiJson<{ ticket: { final_response: string; draft_resolution: string } }>(
+    env,
+    `/api/tickets/${cold.data.ticket.id}`
+  );
+  assert.equal(approvedDetail.status, 200);
+  assert.ok(
+    approvedDetail.data.ticket.final_response.includes(diagnostic),
+    `GET approved ticket detail stripped operator diagnostic text: ${approvedDetail.data.ticket.final_response}`
+  );
+
+  // 3. Repeat incident on a different agent -> memory HIT reusing the approved fix
+  const repeat = await apiJson<{ ticket: { id: string; memory_hit: boolean; assigned_agent: string; recalled_from_agent: string | null; recalled_memory_id: string | null } }>(
+    env,
+    "/api/tickets",
+    "POST",
+    {
+      title: "Checkout API 504 gateway timeout on EU card SCA retries",
+      description: "Slack alert on EU payment gateway: 504 timeouts during Visa/Mastercard SCA callbacks.",
+      channel: "slack-alert",
+      force_agent: "infra-agent",
+    }
+  );
+  assert.equal(repeat.status, 201);
+  assert.equal(repeat.data.ticket.memory_hit, true);
+  assert.equal(repeat.data.ticket.assigned_agent, "infra-agent");
+  assert.equal(repeat.data.ticket.recalled_from_agent, "billing-agent");
+  assert.equal(repeat.data.ticket.recalled_memory_id, approved.data.memory_id);
+
+  // 4. GET detail of the recalled ticket must preserve the approved diagnostic text
+  const repeatDetail = await apiJson<{
+    ticket: { memory_hit: boolean; final_response: string; draft_resolution: string; legacy_unmeasured_raw: string | null };
+    traces: Array<{ reasoning: string }>;
+  }>(env, `/api/tickets/${repeat.data.ticket.id}`);
+  assert.equal(repeatDetail.status, 200);
+  assert.equal(repeatDetail.data.ticket.memory_hit, true);
+  assert.equal(repeatDetail.data.ticket.legacy_unmeasured_raw, null);
+  assert.ok(
+    repeatDetail.data.ticket.final_response.includes(diagnostic),
+    `GET recalled ticket detail stripped operator diagnostic text: ${repeatDetail.data.ticket.final_response}`
+  );
+  assert.ok(repeatDetail.data.ticket.final_response.includes(`Applied Fix: ${verifiedResolution}`));
+  assert.equal(repeatDetail.data.ticket.draft_resolution, verifiedResolution);
+
+  const list = await apiJson<{ tickets: Array<{ id: string; final_response: string }> }>(env, "/api/tickets");
+  const listedRepeat = list.data.tickets.find((t) => t.id === repeat.data.ticket.id);
+  assert.ok(listedRepeat && listedRepeat.final_response.includes(diagnostic), "GET /api/tickets must keep operator diagnostic text");
+
+  // 5. Legacy demo seed text stored in the DB is still sanitized on GET detail
+  const legacyFinal =
+    "Solved in 1 step from Meko Collective Memory (mem_legacy_v1, v1) — 0 repeat human work.\n\nRoot Cause: EU ACS challenge exceeded the gateway 8s timeout.\n\nApplied Fix: Enable async 3DS2 polling on gateway-eu-west. Saved 15220 tokens.\n\nGuardrail Checked: Never retry 504 without checking payment_intent status.";
+  sqlite.prepare("UPDATE tickets SET final_response = ? WHERE id = ?").run(legacyFinal, repeat.data.ticket.id);
+  sqlite
+    .prepare("UPDATE decision_traces SET reasoning = ? WHERE ticket_id = ? AND step_index = 3")
+    .run(
+      "Resolved in 1 step without human escalation. Saved 15220 tokens (93%) vs context-stuffing baseline.",
+      repeat.data.ticket.id
+    );
+  const storedFinal = sqlite.prepare("SELECT final_response FROM tickets WHERE id = ?").get(repeat.data.ticket.id) as {
+    final_response: string;
+  };
+  assert.equal(storedFinal.final_response, legacyFinal, "legacy text must be present in DB so GET sanitization is what is tested");
+
+  const legacyDetail = await apiJson<{
+    ticket: { final_response: string };
+    traces: Array<{ step_index: number; reasoning: string }>;
+  }>(env, `/api/tickets/${repeat.data.ticket.id}`);
+  assert.equal(legacyDetail.status, 200);
+  assertNoPresentedFakeClaims("legacy demo ticket detail", legacyDetail.data);
+  assert.equal(legacyDetail.data.ticket.final_response.includes("Saved 15220 tokens"), false);
+  const legacyTrace = legacyDetail.data.traces.find((tr) => tr.step_index === 3);
+  assert.ok(legacyTrace);
+  assert.equal(legacyTrace!.reasoning.includes("15220"), false);
+  assert.equal(legacyTrace!.reasoning.includes("93%"), false);
+  assert.match(legacyTrace!.reasoning, /Resolved from shared memory without human escalation/);
+  assert.match(legacyDetail.data.ticket.final_response, /Applied Fix: Enable async 3DS2 polling on gateway-eu-west\./);
+});
