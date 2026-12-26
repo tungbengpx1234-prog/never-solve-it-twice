@@ -1,4 +1,5 @@
 import type { AgentId, MekoMcpLogRecord, TicketChannel } from "../shared/types.ts";
+import { isLegacyUnmeasuredTokenLog } from "../shared/honesty.ts";
 import type { Env } from "./env.ts";
 import {
   approveAndPromoteTicket,
@@ -171,6 +172,11 @@ export async function handleApiRequest(request: Request, env: Env): Promise<Resp
         is_error: Number(r.is_error ?? 0) === 1,
         latency_ms: Number(r.latency_ms ?? 0),
         created_at: String(r.created_at),
+        measurement_status:
+          String(r.measurement_status ?? "") === "invalid_unmeasured" ||
+          isLegacyUnmeasuredTokenLog(String(r.tool_name))
+            ? "invalid_unmeasured"
+            : "measured",
       }));
       return json({ logs });
     }
@@ -191,6 +197,8 @@ export async function handleApiRequest(request: Request, env: Env): Promise<Resp
         "## Metrics",
         `- Total tickets: ${metrics.total_tickets} (Hits: ${metrics.memory_hits}, Cold misses: ${metrics.cold_misses})`,
         `- Cross-agent memory reuses: ${metrics.cross_agent_reuses}`,
+        `- Memory hit rate: ${metrics.memory_hit_rate_numerator} / ${metrics.memory_hit_rate_denominator}`,
+        `- Escalation reduction: not measured yet`,
         `- Token savings: not measured yet`,
         `- Avg steps: not measured yet`,
         "",

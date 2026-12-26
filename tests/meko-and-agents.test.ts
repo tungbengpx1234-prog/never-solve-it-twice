@@ -9,17 +9,10 @@ import { handleApiRequest } from "../worker/index.ts";
 import { parseSsePayload, unwrapToolText } from "../worker/meko/protocol.ts";
 import { computeHybridScore } from "../worker/meko/scoring.ts";
 
-/**
- * Minimal D1Database shim backed by Node 24's built-in node:sqlite (in-memory).
- * Executes our exact migrations/0001_init.sql schema with zero external dependencies.
- */
-function createInMemoryD1(): D1Database {
-  const sqlite = new DatabaseSync(":memory:");
-  const migrationsDir = fileURLToPath(new URL("../migrations/", import.meta.url));
-  for (const file of readdirSync(migrationsDir).filter((name) => name.endsWith(".sql")).sort()) {
-    sqlite.exec(readFileSync(join(migrationsDir, file), "utf8"));
-  }
+const migrationsDir = fileURLToPath(new URL("../migrations/", import.meta.url));
+const fixturesDir = fileURLToPath(new URL("./fixtures/", import.meta.url));
 
+function wrapSqlite(sqlite: DatabaseSync): D1Database {
   const makeStmt = (sql: string, params: unknown[] = []) => {
     const stmt = {
       bind(...args: unknown[]) {
@@ -56,6 +49,38 @@ function createInMemoryD1(): D1Database {
       return results;
     },
   } as unknown as D1Database;
+}
+
+/**
+ * Minimal D1Database shim backed by Node 24's built-in node:sqlite (in-memory).
+ * Executes our exact migrations/*.sql schema with zero external dependencies.
+ */
+function createInMemoryD1(): { db: D1Database; sqlite: DatabaseSync } {
+  const sqlite = new DatabaseSync(":memory:");
+  for (const file of readdirSync(migrationsDir).filter((name) => name.endsWith(".sql")).sort()) {
+    sqlite.exec(readFileSync(join(migrationsDir, file), "utf8"));
+  }
+  return { db: wrapSqlite(sqlite), sqlite };
+}
+
+function displayJson(value: unknown): string {
+  return JSON.stringify(value, (key, val) => (key === "legacy_unmeasured_raw" ? undefined : val));
+}
+
+function assertNoPresentedFakeClaims(label: string, value: unknown): void {
+  const text = displayJson(value);
+  for (const needle of [
+    "Solved in 1 step",
+    "Resolved in 1 step",
+    "Saved 15220 tokens",
+    "15220",
+    "93%",
+    "\"tokens_saved\":15220",
+    "Escalation Drop",
+    "0 repeat human work",
+  ]) {
+    assert.equal(text.includes(needle), false, `${label} still presents fake claim ${JSON.stringify(needle)}: ${text}`);
+  }
 }
 
 function makeEnv(db: D1Database): Env {
@@ -109,7 +134,7 @@ test("Hybrid scoring matches cross-channel EU 3DS / SCA terminology", () => {
 });
 
 test("End-to-end flow: Cold MISS -> Human Approve & Promote -> Cross-Agent HIT -> Supersede Invalidation", async () => {
-  const db = createInMemoryD1();
+  const { db } = createInMemoryD1();
   const env = makeEnv(db);
 
   // 1. Cold incident hits billing-agent -> MISS
@@ -229,6 +254,9 @@ test("End-to-end flow: Cold MISS -> Human Approve & Promote -> Cross-Agent HIT -
       tokens_saved: number | null;
       avg_steps_cold: number | null;
       avg_steps_hit: number | null;
+      memory_hit_rate_numerator: number;
+      memory_hit_rate_denominator: number;
+      repeat_escalation_rate_drop_pct: number | null;
       total_mcp_calls: number;
     };
   }>(env, "/api/metrics");
@@ -240,6 +268,9 @@ test("End-to-end flow: Cold MISS -> Human Approve & Promote -> Cross-Agent HIT -
   assert.equal(metricsRes.data.metrics.tokens_saved, null);
   assert.equal(metricsRes.data.metrics.avg_steps_cold, null);
   assert.equal(metricsRes.data.metrics.avg_steps_hit, null);
+  assert.equal(metricsRes.data.metrics.memory_hit_rate_numerator, 2);
+  assert.equal(metricsRes.data.metrics.memory_hit_rate_denominator, 3);
+  assert.equal(metricsRes.data.metrics.repeat_escalation_rate_drop_pct, null);
   assert.ok(metricsRes.data.metrics.total_mcp_calls >= 12);
 
   const logsRes = await apiJson<{ logs: Array<{ tool_name: string }> }>(env, "/api/mcp-logs");
@@ -268,4 +299,423 @@ test("End-to-end flow: Cold MISS -> Human Approve & Promote -> Cross-Agent HIT -
   assert.equal(auditRes.status, 200);
   assert.equal(auditRes.data.artifact.filename, "collective-memory-audit.md");
   assert.equal(auditRes.data.artifact.content_hash.length, 64);
+});
+
+test("Parent-schema upgrade sanitizes legacy hardcoded claims without dropping audit or real MCP latency", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(readFileSync(join(fixturesDir, "bede16ae_0001_init.sql"), "utf8"));
+
+  const now = "2026-12-01T00:00:00.000Z";
+  sqlite
+    .prepare(
+      `INSERT INTO tickets (
+        id, external_ref, title, description, channel, customer_tier, incident_class,
+        assigned_agent, status, meko_conversation_id, memory_hit, recalled_memory_id,
+        recalled_memory_score, recalled_from_agent, match_reasoning, skipped_superseded_json,
+        draft_root_cause, draft_resolution, draft_guardrails, final_response, steps_taken,
+        baseline_tokens, meko_tokens, latency_ms, approved_by, promoted_memory_id,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, '[]', ?, ?, ?, ?, 1, 16400, 1180, 45, NULL, NULL, ?, ?)`
+    )
+    .run(
+      "tkt_legacy_hit",
+      "INC-1042",
+      "Checkout API 504 gateway timeout on EU card SCA retries",
+      "Slack alert on EU payment gateway: 504 timeouts during Visa/Mastercard SCA callbacks.",
+      "slack-alert",
+      "enterprise",
+      "billing.3ds_timeout",
+      "infra-agent",
+      "resolved_from_memory",
+      "conv_legacy_hit",
+      "mem_legacy_v1",
+      0.98,
+      "billing-agent",
+      "Recalled verified v1 fix from billing-agent.",
+      "EU ACS challenge exceeded the gateway 8s timeout.",
+      "Enable async 3DS2 polling on gateway-eu-west.",
+      "Never retry 504 without checking payment_intent status.",
+      "Solved in 1 step from Meko Collective Memory (mem_legacy_v1, v1) — 0 repeat human work.\n\nRoot Cause: EU ACS challenge exceeded the gateway 8s timeout.\n\nApplied Fix: Enable async 3DS2 polling on gateway-eu-west.\n\nGuardrail Checked: Never retry 504 without checking payment_intent status.",
+      now,
+      now
+    );
+
+  sqlite
+    .prepare(
+      `INSERT INTO decision_traces (
+        id, ticket_id, step_index, agent_id, action, meko_tool, reasoning,
+        payload_json, tokens_used, latency_ms, created_at
+      ) VALUES (?, ?, 3, 'infra-agent', 'resolved_from_shared_memory', 'conversation_add_message', ?, ?, 430, 35, ?)`
+    )
+    .run(
+      "tr_legacy_hit",
+      "tkt_legacy_hit",
+      "Resolved in 1 step without human escalation. Saved 15220 tokens (93%) vs context-stuffing baseline.",
+      JSON.stringify({
+        recalled_memory_id: "mem_legacy_v1",
+        cross_agent_transfer: true,
+        tokens_saved: 15220,
+      }),
+      now
+    );
+
+  sqlite
+    .prepare(
+      `INSERT INTO meko_mcp_logs (
+        id, mode, rpc_method, tool_name, agent_id, conversation_id, datapack_id,
+        request_json, response_json, is_error, latency_ms, created_at
+      ) VALUES (?, 'local-d1', 'tools/call', ?, 'infra-agent', 'conv_legacy_hit', 'dp-test-collective', ?, ?, 0, ?, ?)`
+    )
+    .run(
+      "mcp_legacy_search",
+      "context_search",
+      JSON.stringify({ query: "Checkout API 504", conversation_id: "conv_legacy_hit" }),
+      JSON.stringify({ match_quality: "high" }),
+      17,
+      now
+    );
+  sqlite
+    .prepare(
+      `INSERT INTO meko_mcp_logs (
+        id, mode, rpc_method, tool_name, agent_id, conversation_id, datapack_id,
+        request_json, response_json, is_error, latency_ms, created_at
+      ) VALUES (?, 'local-d1', 'tools/call', ?, 'infra-agent', 'conv_legacy_hit', 'dp-test-collective', ?, ?, 0, ?, ?)`
+    )
+    .run(
+      "mcp_legacy_tokens",
+      "track_token_usage",
+      JSON.stringify({
+        conversation_id: "conv_legacy_hit",
+        input_tokens: 890,
+        output_tokens: 290,
+        model: "meko-context-guided",
+      }),
+      JSON.stringify({ tracked: true, total_tokens: 1180 }),
+      9,
+      now
+    );
+
+  sqlite.exec(readFileSync(join(migrationsDir, "0002_unmeasured_metrics.sql"), "utf8"));
+
+  const ticketRow = sqlite.prepare("SELECT * FROM tickets WHERE id = ?").get("tkt_legacy_hit") as Record<
+    string,
+    unknown
+  >;
+  const traceRow = sqlite.prepare("SELECT * FROM decision_traces WHERE id = ?").get("tr_legacy_hit") as Record<
+    string,
+    unknown
+  >;
+  const tokenLog = sqlite.prepare("SELECT * FROM meko_mcp_logs WHERE id = ?").get("mcp_legacy_tokens") as Record<
+    string,
+    unknown
+  >;
+  const searchLog = sqlite.prepare("SELECT * FROM meko_mcp_logs WHERE id = ?").get("mcp_legacy_search") as Record<
+    string,
+    unknown
+  >;
+
+  assert.equal(ticketRow.id, "tkt_legacy_hit");
+  assert.equal(ticketRow.title, "Checkout API 504 gateway timeout on EU card SCA retries");
+  assert.equal(
+    ticketRow.description,
+    "Slack alert on EU payment gateway: 504 timeouts during Visa/Mastercard SCA callbacks."
+  );
+  assert.equal(ticketRow.draft_root_cause, "EU ACS challenge exceeded the gateway 8s timeout.");
+  assert.equal(ticketRow.draft_resolution, "Enable async 3DS2 polling on gateway-eu-west.");
+  assert.equal(ticketRow.draft_guardrails, "Never retry 504 without checking payment_intent status.");
+  assert.equal(ticketRow.recalled_from_agent, "billing-agent");
+  assert.equal(ticketRow.assigned_agent, "infra-agent");
+  assert.equal(ticketRow.steps_taken, null);
+  assert.equal(ticketRow.baseline_tokens, null);
+  assert.equal(ticketRow.meko_tokens, null);
+  assert.equal(ticketRow.latency_ms, null);
+  assert.equal(String(ticketRow.final_response).includes("Solved in 1 step"), false);
+  assert.equal(String(ticketRow.final_response).includes("0 repeat human work"), false);
+  assert.match(String(ticketRow.legacy_unmeasured_raw), /Solved in 1 step/);
+
+  assert.equal(traceRow.tokens_used, null);
+  assert.equal(traceRow.latency_ms, null);
+  assert.equal(String(traceRow.reasoning).includes("15220"), false);
+  assert.equal(String(traceRow.reasoning).includes("93%"), false);
+  assert.equal(String(traceRow.payload_json).includes("tokens_saved"), false);
+  assert.equal(String(traceRow.payload_json).includes("15220"), false);
+  assert.match(String(traceRow.payload_json), /mem_legacy_v1/);
+  assert.match(String(traceRow.legacy_unmeasured_raw), /Saved 15220 tokens \(93%\)/);
+  assert.match(String(traceRow.legacy_unmeasured_raw), /tokens_saved/);
+
+  assert.equal(tokenLog.tool_name, "track_token_usage");
+  assert.equal(tokenLog.measurement_status, "invalid_unmeasured");
+  assert.equal(tokenLog.latency_ms, 9);
+  assert.match(String(tokenLog.request_json), /"input_tokens":890/);
+  assert.equal(searchLog.tool_name, "context_search");
+  assert.equal(searchLog.measurement_status, "measured");
+  assert.equal(searchLog.latency_ms, 17);
+
+  const env = makeEnv(wrapSqlite(sqlite));
+  const detail = await apiJson<{
+    ticket: {
+      id: string;
+      title: string;
+      description: string;
+      draft_root_cause: string;
+      draft_resolution: string;
+      draft_guardrails: string;
+      final_response: string;
+      recalled_from_agent: string;
+      assigned_agent: string;
+      legacy_unmeasured_raw: string | null;
+    };
+    traces: Array<{
+      reasoning: string;
+      payload: Record<string, unknown>;
+      legacy_unmeasured_raw: string | null;
+    }>;
+  }>(env, "/api/tickets/tkt_legacy_hit");
+  assert.equal(detail.status, 200);
+  assert.equal(detail.data.ticket.id, "tkt_legacy_hit");
+  assert.equal(detail.data.ticket.title, "Checkout API 504 gateway timeout on EU card SCA retries");
+  assert.equal(detail.data.ticket.draft_root_cause, "EU ACS challenge exceeded the gateway 8s timeout.");
+  assert.equal(detail.data.ticket.draft_resolution, "Enable async 3DS2 polling on gateway-eu-west.");
+  assert.equal(detail.data.ticket.draft_guardrails, "Never retry 504 without checking payment_intent status.");
+  assert.equal(detail.data.ticket.recalled_from_agent, "billing-agent");
+  assertNoPresentedFakeClaims("API ticket detail", {
+    ticket: { ...detail.data.ticket, legacy_unmeasured_raw: undefined },
+    traces: detail.data.traces.map((tr) => ({ ...tr, legacy_unmeasured_raw: undefined })),
+  });
+  assert.equal(detail.data.traces[0].payload.recalled_memory_id, "mem_legacy_v1");
+  assert.equal(detail.data.traces[0].payload.tokens_saved, undefined);
+  assert.match(String(detail.data.ticket.legacy_unmeasured_raw), /Solved in 1 step/);
+  assert.match(String(detail.data.traces[0].legacy_unmeasured_raw), /93%/);
+
+  const logsRes = await apiJson<{
+    logs: Array<{
+      id: string;
+      tool_name: string;
+      latency_ms: number;
+      measurement_status: string;
+      request: Record<string, unknown>;
+    }>;
+  }>(env, "/api/mcp-logs");
+  const apiTokenLog = logsRes.data.logs.find((l) => l.id === "mcp_legacy_tokens");
+  const apiSearchLog = logsRes.data.logs.find((l) => l.id === "mcp_legacy_search");
+  assert.ok(apiTokenLog);
+  assert.ok(apiSearchLog);
+  assert.equal(apiTokenLog?.measurement_status, "invalid_unmeasured");
+  assert.equal(apiTokenLog?.latency_ms, 9);
+  assert.equal(apiTokenLog?.request.input_tokens, 890);
+  assert.equal(apiSearchLog?.measurement_status, "measured");
+  assert.equal(apiSearchLog?.latency_ms, 17);
+
+  const uiFacing = {
+    ticketBanner: detail.data.ticket.final_response,
+    traceReasoning: detail.data.traces[0].reasoning,
+    tracePayload: detail.data.traces[0].payload,
+    mcpLabel:
+      apiTokenLog?.measurement_status === "invalid_unmeasured"
+        ? "invalid/unmeasured token usage (legacy; not a real measurement)"
+        : apiTokenLog?.tool_name,
+  };
+  assertNoPresentedFakeClaims("UI-facing fields", uiFacing);
+});
+
+test("Memory hit rate reports numerator/denominator and is never labeled escalation drop", async () => {
+  const { db } = createInMemoryD1();
+  const env = makeEnv(db);
+
+  const coldA = await apiJson<{ ticket: { id: string; status: string; memory_hit: boolean } }>(
+    env,
+    "/api/tickets",
+    "POST",
+    {
+      title: "EU Visa/Mastercard checkout failing with 3DS timeout",
+      description: "Customers in Germany get HTTP 504 during PSD2 3DS2 issuer verification.",
+      channel: "web-chat",
+      force_agent: "billing-agent",
+    }
+  );
+  assert.equal(coldA.data.ticket.memory_hit, false);
+
+  await apiJson(env, `/api/tickets/${coldA.data.ticket.id}/approve`, "POST", {
+    root_cause: "EU ACS challenge exceeded 8s synchronous gateway timeout.",
+    verified_resolution: "Enable async 3DS2 polling (25s window) on gateway-eu-west v2.14.",
+    guardrails: "Never retry 504 authorization without checking payment_intent status.",
+    approved_by: "tung-oncall@acme.dev",
+  });
+
+  const hitA = await apiJson<{ ticket: { memory_hit: boolean } }>(env, "/api/tickets", "POST", {
+    title: "Checkout API 504 gateway timeout on EU card SCA retries",
+    description: "Slack alert on EU payment gateway: 504 timeouts during Visa/Mastercard SCA callbacks.",
+    channel: "slack-alert",
+    force_agent: "infra-agent",
+  });
+  assert.equal(hitA.data.ticket.memory_hit, true);
+
+  const oneOfTwo = await apiJson<{
+    metrics: {
+      memory_hits: number;
+      total_tickets: number;
+      awaiting_approval: number;
+      memory_hit_rate_pct: number | null;
+      memory_hit_rate_numerator: number;
+      memory_hit_rate_denominator: number;
+      repeat_escalation_rate_drop_pct: number | null;
+    };
+  }>(env, "/api/metrics");
+  assert.equal(oneOfTwo.data.metrics.memory_hits, 1);
+  assert.equal(oneOfTwo.data.metrics.total_tickets, 2);
+  assert.equal(oneOfTwo.data.metrics.memory_hit_rate_numerator, 1);
+  assert.equal(oneOfTwo.data.metrics.memory_hit_rate_denominator, 2);
+  assert.equal(oneOfTwo.data.metrics.memory_hit_rate_pct, 50);
+  assert.equal(oneOfTwo.data.metrics.repeat_escalation_rate_drop_pct, null);
+  assertNoPresentedFakeClaims("1/2 metrics payload", oneOfTwo.data.metrics);
+  assert.equal(JSON.stringify(oneOfTwo.data.metrics).includes("escalation drop"), false);
+
+  const coldB = await apiJson<{ ticket: { id: string; memory_hit: boolean; status: string } }>(
+    env,
+    "/api/tickets",
+    "POST",
+    {
+      title: "Stripe invoice.paid webhook firing 3x causing duplicate credits",
+      description: "API webhook monitor flagged 3 identical invoice.paid deliveries after 6s timeout.",
+      channel: "api-webhook",
+      force_agent: "infra-agent",
+    }
+  );
+  const coldC = await apiJson<{ ticket: { id: string; memory_hit: boolean; status: string } }>(
+    env,
+    "/api/tickets",
+    "POST",
+    {
+      title: "Okta SAML SSO login rejected with NotBefore assertion error",
+      description: "NordBank cannot sign in via Okta SAML SSO. AssertionNotYetValid.",
+      channel: "email",
+      force_agent: "infra-agent",
+    }
+  );
+  assert.equal(coldB.data.ticket.memory_hit, false);
+  assert.equal(coldC.data.ticket.memory_hit, false);
+
+  const awaitingTwo = await apiJson<{ metrics: { awaiting_approval: number; total_tickets: number } }>(
+    env,
+    "/api/metrics"
+  );
+  assert.equal(awaitingTwo.data.metrics.total_tickets, 4);
+  assert.equal(awaitingTwo.data.metrics.awaiting_approval, 2);
+
+  await apiJson(env, `/api/tickets/${coldB.data.ticket.id}/approve`, "POST", {
+    root_cause: "Webhook retries credited the workspace because event.id was not deduplicated.",
+    verified_resolution: "Pause replay and reconcile duplicate ledger rows by invoice_id.",
+    guardrails: "Never delete raw webhook audit logs.",
+    approved_by: "tung-oncall@acme.dev",
+  });
+  await apiJson(env, `/api/tickets/${coldC.data.ticket.id}/approve`, "POST", {
+    root_cause: "IdP clock drifted ahead of the auth gateway.",
+    verified_resolution: "Set SAML clockSkewToleranceSeconds to 120s.",
+    guardrails: "Never raise clockSkewToleranceSeconds above 300s.",
+    approved_by: "tung-oncall@acme.dev",
+  });
+
+  const afterResolve = await apiJson<{
+    metrics: {
+      memory_hits: number;
+      total_tickets: number;
+      awaiting_approval: number;
+      memory_hit_rate_pct: number | null;
+      memory_hit_rate_numerator: number;
+      memory_hit_rate_denominator: number;
+      repeat_escalation_rate_drop_pct: number | null;
+    };
+  }>(env, "/api/metrics");
+  assert.equal(afterResolve.data.metrics.awaiting_approval, 0);
+  assert.equal(afterResolve.data.metrics.memory_hits, 1);
+  assert.equal(afterResolve.data.metrics.total_tickets, 4);
+  assert.equal(afterResolve.data.metrics.memory_hit_rate_numerator, 1);
+  assert.equal(afterResolve.data.metrics.memory_hit_rate_denominator, 4);
+  assert.equal(afterResolve.data.metrics.repeat_escalation_rate_drop_pct, null);
+
+  const hitB = await apiJson<{ ticket: { memory_hit: boolean } }>(env, "/api/tickets", "POST", {
+    title: "EU Mastercard checkout 504 during 3DS challenge",
+    description: "French buyers hitting 504 timeout on PSD2 3DS2 bank challenge.",
+    channel: "api-webhook",
+    force_agent: "infra-agent",
+  });
+  assert.equal(hitB.data.ticket.memory_hit, true);
+
+  // After the extra hit the desk is 2 hits / 5 tickets. Build a clean 2/4 fixture by
+  // resetting and creating two cold tickets, promoting one class, then recalling it twice
+  // after the second cold class is also resolved.
+  await apiJson(env, "/api/demo/reset", "POST");
+
+  const cold3ds = await apiJson<{ ticket: { id: string } }>(env, "/api/tickets", "POST", {
+    title: "EU Visa/Mastercard checkout failing with 3DS timeout",
+    description: "Customers in Germany get HTTP 504 during PSD2 3DS2 issuer verification.",
+    channel: "web-chat",
+    force_agent: "billing-agent",
+  });
+  const coldWebhook = await apiJson<{ ticket: { id: string } }>(env, "/api/tickets", "POST", {
+    title: "Stripe invoice.paid webhook firing 3x causing duplicate credits",
+    description: "API webhook monitor flagged 3 identical invoice.paid deliveries after 6s timeout.",
+    channel: "api-webhook",
+    force_agent: "infra-agent",
+  });
+  const awaitingAgain = await apiJson<{ metrics: { awaiting_approval: number; total_tickets: number } }>(
+    env,
+    "/api/metrics"
+  );
+  assert.equal(awaitingAgain.data.metrics.total_tickets, 2);
+  assert.equal(awaitingAgain.data.metrics.awaiting_approval, 2);
+
+  await apiJson(env, `/api/tickets/${cold3ds.data.ticket.id}/approve`, "POST", {
+    root_cause: "EU ACS challenge exceeded 8s synchronous gateway timeout.",
+    verified_resolution: "Enable async 3DS2 polling (25s window) on gateway-eu-west v2.14.",
+    guardrails: "Never retry 504 authorization without checking payment_intent status.",
+    approved_by: "tung-oncall@acme.dev",
+  });
+  await apiJson(env, `/api/tickets/${coldWebhook.data.ticket.id}/approve`, "POST", {
+    root_cause: "Webhook retries credited the workspace because event.id was not deduplicated.",
+    verified_resolution: "Pause replay and reconcile duplicate ledger rows by invoice_id.",
+    guardrails: "Never delete raw webhook audit logs.",
+    approved_by: "tung-oncall@acme.dev",
+  });
+
+  const hit3ds = await apiJson<{ ticket: { memory_hit: boolean } }>(env, "/api/tickets", "POST", {
+    title: "Checkout API 504 gateway timeout on EU card SCA retries",
+    description: "Slack alert on EU payment gateway: 504 timeouts during Visa/Mastercard SCA callbacks.",
+    channel: "slack-alert",
+    force_agent: "infra-agent",
+  });
+  const hitWebhook = await apiJson<{ ticket: { memory_hit: boolean } }>(env, "/api/tickets", "POST", {
+    title: "Duplicate invoice.paid webhook retry credited the ledger twice",
+    description: "invoice.paid webhook retried after timeout and created duplicate credits.",
+    channel: "api-webhook",
+    force_agent: "billing-agent",
+  });
+  assert.equal(hit3ds.data.ticket.memory_hit, true);
+  assert.equal(hitWebhook.data.ticket.memory_hit, true);
+
+  const twoOfFour = await apiJson<{
+    metrics: {
+      memory_hits: number;
+      total_tickets: number;
+      awaiting_approval: number;
+      memory_hit_rate_pct: number | null;
+      memory_hit_rate_numerator: number;
+      memory_hit_rate_denominator: number;
+      repeat_escalation_rate_drop_pct: number | null;
+    };
+  }>(env, "/api/metrics");
+  assert.equal(twoOfFour.data.metrics.awaiting_approval, 0);
+  assert.equal(twoOfFour.data.metrics.memory_hits, 2);
+  assert.equal(twoOfFour.data.metrics.total_tickets, 4);
+  assert.equal(twoOfFour.data.metrics.memory_hit_rate_numerator, 2);
+  assert.equal(twoOfFour.data.metrics.memory_hit_rate_denominator, 4);
+  assert.equal(twoOfFour.data.metrics.memory_hit_rate_pct, 50);
+  assert.equal(twoOfFour.data.metrics.repeat_escalation_rate_drop_pct, null);
+  assertNoPresentedFakeClaims("2/4 metrics payload", twoOfFour.data.metrics);
+
+  const auditRes = await apiJson<{ markdown: string }>(env, "/api/artifacts/audit-report", "POST");
+  assert.match(auditRes.data.markdown, /Memory hit rate: 2 \/ 4/);
+  assert.match(auditRes.data.markdown, /Escalation reduction: not measured yet/);
+  assert.equal(auditRes.data.markdown.includes("Escalation Drop"), false);
+  assert.equal(auditRes.data.markdown.includes("50%"), false);
 });

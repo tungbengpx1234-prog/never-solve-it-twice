@@ -8,6 +8,7 @@ import type {
 } from "../../shared/types.ts";
 import type { LoggedMekoService } from "../meko/index.ts";
 import { COLD_PLAYBOOKS } from "./scenarios.ts";
+import { sanitizeDisplayText, sanitizeTracePayload } from "../../shared/honesty.ts";
 
 const HIT_THRESHOLD = 0.56;
 
@@ -87,7 +88,8 @@ export function rowToTicket(row: Record<string, unknown>): TicketRecord {
     draft_root_cause: String(row.draft_root_cause),
     draft_resolution: String(row.draft_resolution),
     draft_guardrails: String(row.draft_guardrails),
-    final_response: String(row.final_response),
+    final_response: sanitizeDisplayText(String(row.final_response)),
+    legacy_unmeasured_raw: row.legacy_unmeasured_raw ? String(row.legacy_unmeasured_raw) : null,
     steps_taken: optionalNumber(row.steps_taken),
     baseline_tokens: optionalNumber(row.baseline_tokens),
     meko_tokens: optionalNumber(row.meko_tokens),
@@ -107,17 +109,18 @@ export function rowToTrace(row: Record<string, unknown>): DecisionTraceStep {
     agent_id: String(row.agent_id) as DecisionTraceStep["agent_id"],
     action: String(row.action),
     meko_tool: row.meko_tool ? String(row.meko_tool) : null,
-    reasoning: String(row.reasoning),
-    payload: JSON.parse(String(row.payload_json || "{}")) as Record<string, unknown>,
+    reasoning: sanitizeDisplayText(String(row.reasoning)),
+    payload: sanitizeTracePayload(JSON.parse(String(row.payload_json || "{}")) as Record<string, unknown>),
     tokens_used: optionalNumber(row.tokens_used),
     latency_ms: optionalNumber(row.latency_ms),
     created_at: String(row.created_at),
+    legacy_unmeasured_raw: row.legacy_unmeasured_raw ? String(row.legacy_unmeasured_raw) : null,
   };
 }
 
 async function addTraceStep(
   db: D1Database,
-  step: Omit<DecisionTraceStep, "id" | "created_at">
+  step: Omit<DecisionTraceStep, "id" | "created_at" | "legacy_unmeasured_raw">
 ): Promise<DecisionTraceStep> {
   const id = `tr_${crypto.randomUUID().slice(0, 12)}`;
   const created_at = new Date().toISOString();
@@ -255,7 +258,7 @@ export async function intakeTicket(
   );
 
   if (bestActive) {
-    // RESOLVED FROM SHARED MEMORY — 0 repeat human work
+    // RESOLVED FROM SHARED MEMORY
     await meko.recordMemoryReuse({
       memory_id: bestActive.memory_id,
       reused_by_agent: assignedAgent,
@@ -273,7 +276,7 @@ export async function intakeTicket(
     }`;
 
     const finalResponse = [
-      `Solved from Meko Collective Memory (${bestActive.memory_id}, v${bestActive.version}) — 0 repeat human work.`,
+      `Solved from Meko Collective Memory (${bestActive.memory_id}, v${bestActive.version}).`,
       `Root Cause: ${bestActive.root_cause}`,
       `Applied Fix: ${bestActive.verified_resolution}`,
       `Guardrail Checked: ${bestActive.guardrails}`,
@@ -658,9 +661,8 @@ export async function getDeskMetrics(
   const totalReuses = mems.reduce((a, b) => a + b.reuse_count, 0);
   const crossAgentReuses = mems.reduce((a, b) => a + b.cross_agent_reuse_count, 0);
 
-  // Repeat escalation drop: every memory hit avoided a repeat human escalation
-  const repeatDropPct =
-    totalTickets > 0 ? Math.round((memoryHits / totalTickets) * 100) : 0;
+  const memoryHitRatePct =
+    totalTickets > 0 ? Math.round((memoryHits / totalTickets) * 100) : null;
 
   return {
     mode: meko.mode,
@@ -675,7 +677,10 @@ export async function getDeskMetrics(
     superseded_memories: supersededMemories,
     total_memory_reuses: totalReuses,
     cross_agent_reuses: crossAgentReuses,
-    repeat_escalation_rate_drop_pct: repeatDropPct,
+    memory_hit_rate_pct: memoryHitRatePct,
+    memory_hit_rate_numerator: memoryHits,
+    memory_hit_rate_denominator: totalTickets,
+    repeat_escalation_rate_drop_pct: null,
     avg_steps_cold: null,
     avg_steps_hit: null,
     total_baseline_tokens: null,

@@ -219,9 +219,11 @@ function render(): void {
           <div class="metric-sub">total reuses: ${m?.total_memory_reuses ?? 0}</div>
         </div>
         <div class="metric-card">
-          <div class="metric-label">Escalation Drop</div>
-          <div class="metric-value val-green">${m?.repeat_escalation_rate_drop_pct ?? 0}%</div>
-          <div class="metric-sub">0 repeat human work</div>
+          <div class="metric-label">Memory hit rate</div>
+          <div class="metric-value val-green">${m?.memory_hit_rate_numerator ?? 0} / ${m?.memory_hit_rate_denominator ?? 0}</div>
+          <div class="metric-sub">${
+            m?.memory_hit_rate_pct == null ? "no tickets yet" : `${m.memory_hit_rate_pct}% of tickets`
+          } · escalation reduction: ${NOT_MEASURED}</div>
         </div>
         <div class="metric-card">
           <div class="metric-label">Steps: Cold → Hit</div>
@@ -400,7 +402,7 @@ function renderTicketDetail(t: TicketRecord, traces: DecisionTraceStep[]): strin
   const recalledBanner = t.memory_hit
     ? `
       <div class="hit-banner">
-        <h3>✓ Solved from Meko Shared Memory — 0 repeat human work</h3>
+        <h3>✓ Solved from Meko Shared Memory</h3>
         <div style="font-size:12.5px;margin-bottom:6px;">${esc(t.match_reasoning ?? "")}</div>
         <div style="display:flex;flex-wrap:wrap;gap:6px;">
           <span class="badge badge-hit">Memory: ${esc(t.recalled_memory_id ?? "")}</span>
@@ -594,8 +596,15 @@ function renderMcpLog(): string {
         </div>
         <div style="color:var(--muted);margin-top:2px;">
           agent=${esc(l.agent_id)} ${l.conversation_id ? `· conv=${esc(l.conversation_id)}` : ""}
+          ${
+            l.measurement_status === "invalid_unmeasured"
+              ? " · invalid/unmeasured token usage (legacy; not a real measurement)"
+              : ""
+          }
         </div>
-        <pre>args: ${esc(JSON.stringify(l.request))}</pre>
+        <pre>${
+          l.measurement_status === "invalid_unmeasured" ? "legacy audit args (unmeasured): " : "args: "
+        }${esc(JSON.stringify(l.request))}</pre>
       </div>
     `
     )

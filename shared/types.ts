@@ -43,6 +43,7 @@ export interface TicketRecord {
   draft_resolution: string;
   draft_guardrails: string;
   final_response: string;
+  legacy_unmeasured_raw?: string | null;
   steps_taken: number | null;
   baseline_tokens: number | null;
   meko_tokens: number | null;
@@ -65,6 +66,7 @@ export interface DecisionTraceStep {
   tokens_used: number | null;
   latency_ms: number | null;
   created_at: string;
+  legacy_unmeasured_raw?: string | null;
 }
 
 export interface SharedMemoryRecord {
@@ -107,6 +109,7 @@ export interface MekoMcpLogRecord {
   is_error: boolean;
   latency_ms: number;
   created_at: string;
+  measurement_status: "measured" | "invalid_unmeasured";
 }
 
 export interface ContextSearchHit {
@@ -166,7 +169,10 @@ export interface DeskMetrics {
   superseded_memories: number;
   total_memory_reuses: number;
   cross_agent_reuses: number;
-  repeat_escalation_rate_drop_pct: number;
+  memory_hit_rate_pct: number | null;
+  memory_hit_rate_numerator: number;
+  memory_hit_rate_denominator: number;
+  repeat_escalation_rate_drop_pct: number | null;
   avg_steps_cold: number | null;
   avg_steps_hit: number | null;
   total_baseline_tokens: number | null;
