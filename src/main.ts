@@ -50,6 +50,35 @@ function esc(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
+const NOT_MEASURED = "not measured yet";
+
+function formatMeasuredNumber(value: number | null | undefined, suffix = ""): string {
+  if (value === null || value === undefined) return NOT_MEASURED;
+  return `${value.toLocaleString()}${suffix}`;
+}
+
+function formatTokenPair(mekoTokens: number | null, baselineTokens: number | null): string {
+  if (mekoTokens === null || baselineTokens === null) return `Tokens: ${NOT_MEASURED}`;
+  return `Tokens: ${mekoTokens.toLocaleString()} vs ${baselineTokens.toLocaleString()} baseline`;
+}
+
+function formatSavedTokens(baselineTokens: number | null, mekoTokens: number | null): string {
+  if (baselineTokens === null || mekoTokens === null) return `Saved tokens: ${NOT_MEASURED}`;
+  return `Saved ${(baselineTokens - mekoTokens).toLocaleString()} tokens`;
+}
+
+function formatTraceMetrics(tokensUsed: number | null, latencyMs: number | null): string {
+  if (tokensUsed === null && latencyMs === null) return NOT_MEASURED;
+  const tokens = tokensUsed === null ? NOT_MEASURED : `${tokensUsed} tok`;
+  const latency = latencyMs === null ? NOT_MEASURED : `${latencyMs}ms`;
+  return `${tokens} · ${latency}`;
+}
+
+function formatTicketMetrics(stepsTaken: number | null, mekoTokens: number | null): string {
+  if (stepsTaken === null && mekoTokens === null) return NOT_MEASURED;
+  return `${formatMeasuredNumber(stepsTaken, " step(s)")} · ${formatMeasuredNumber(mekoTokens, " tok")}`;
+}
+
 function showToast(msg: string) {
   state.toast = msg;
   render();
@@ -95,6 +124,8 @@ async function runGuidedDemo() {
   render();
 
   try {
+    state.selectedTicketId = null;
+    state.selectedTraces = [];
     await api.resetDemo();
     // Step 1: Cold incident hits Billing Agent
     const s1 = state.scenarios[0];
@@ -132,7 +163,7 @@ async function runGuidedDemo() {
       force_agent: "infra-agent",
     });
     await refreshAll(r2.ticket.id);
-    showToast("Step 3/3: CROSS-AGENT HIT! infra-agent resolved in 1 step from billing-agent's Meko memory.");
+    showToast("Step 3/3: CROSS-AGENT HIT! infra-agent resolved from billing-agent's Meko memory.");
   } catch (err) {
     showToast(`Demo error: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
@@ -194,13 +225,21 @@ function render(): void {
         </div>
         <div class="metric-card">
           <div class="metric-label">Steps: Cold → Hit</div>
-          <div class="metric-value">${m?.avg_steps_cold ?? 0} → ${m?.avg_steps_hit ?? 0}</div>
+          <div class="metric-value">${
+            m?.avg_steps_cold == null || m?.avg_steps_hit == null
+              ? NOT_MEASURED
+              : `${m.avg_steps_cold} → ${m.avg_steps_hit}`
+          }</div>
           <div class="metric-sub">avg agent steps/ticket</div>
         </div>
         <div class="metric-card">
           <div class="metric-label">Tokens Saved</div>
-          <div class="metric-value val-green">${m?.token_savings_pct ?? 0}%</div>
-          <div class="metric-sub">${(m?.tokens_saved ?? 0).toLocaleString()} tokens</div>
+          <div class="metric-value val-green">${
+            m?.token_savings_pct == null ? NOT_MEASURED : `${m.token_savings_pct}%`
+          }</div>
+          <div class="metric-sub">${
+            m?.tokens_saved == null ? "token counts pending" : `${m.tokens_saved.toLocaleString()} tokens`
+          }</div>
         </div>
         <div class="metric-card">
           <div class="metric-label">Live Meko MCP Calls</div>
@@ -213,7 +252,7 @@ function render(): void {
         <div class="guided-steps">
           <span class="guided-step ${state.guidedStep >= 1 ? "done" : ""}">1. Cold Incident → Billing Agent (MISS)</span>
           <span class="guided-step ${state.guidedStep >= 2 ? "done" : ""}">2. Operator Approves → Promote to Meko Collective Memory</span>
-          <span class="guided-step ${state.guidedStep >= 3 ? "done" : ""}">3. Repeat Ticket → Infra Agent (1-Step Cross-Agent HIT)</span>
+          <span class="guided-step ${state.guidedStep >= 3 ? "done" : ""}">3. Repeat Ticket → Infra Agent (Cross-Agent HIT)</span>
           <span class="guided-step">4. Supersede Outdated Fix → Stale Workaround Blocked</span>
         </div>
         <div style="font-size:11.5px;color:var(--muted);">
@@ -303,7 +342,7 @@ function render(): void {
                       <div style="font-weight:600;font-size:12.5px;">${esc(t.title)}</div>
                       <div class="ticket-row" style="font-size:11px;color:var(--muted);">
                         <span>${esc(t.assigned_agent)}</span>
-                        <span>${t.steps_taken} step(s) · ${t.meko_tokens.toLocaleString()} tok</span>
+                        <span>${esc(formatTicketMetrics(t.steps_taken, t.meko_tokens))}</span>
                       </div>
                     </div>
                   `
@@ -361,13 +400,13 @@ function renderTicketDetail(t: TicketRecord, traces: DecisionTraceStep[]): strin
   const recalledBanner = t.memory_hit
     ? `
       <div class="hit-banner">
-        <h3>✓ Solved in 1 step from Meko Shared Memory — 0 repeat human work</h3>
+        <h3>✓ Solved from Meko Shared Memory — 0 repeat human work</h3>
         <div style="font-size:12.5px;margin-bottom:6px;">${esc(t.match_reasoning ?? "")}</div>
         <div style="display:flex;flex-wrap:wrap;gap:6px;">
           <span class="badge badge-hit">Memory: ${esc(t.recalled_memory_id ?? "")}</span>
           <span class="badge">Score: ${(t.recalled_memory_score ?? 0).toFixed(2)}</span>
           <span class="badge badge-agent">Learned by: ${esc(t.recalled_from_agent ?? "")} → Reused by: ${esc(t.assigned_agent)}</span>
-          <span class="badge">Saved ${(t.baseline_tokens - t.meko_tokens).toLocaleString()} tokens</span>
+          <span class="badge">${esc(formatSavedTokens(t.baseline_tokens, t.meko_tokens))}</span>
         </div>
       </div>
     `
@@ -442,7 +481,7 @@ function renderTicketDetail(t: TicketRecord, traces: DecisionTraceStep[]): strin
       <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">
         <span class="badge">Channel: ${esc(t.channel)}</span>
         <span class="badge">Conversation: ${esc(t.meko_conversation_id)}</span>
-        <span class="badge">Tokens: ${t.meko_tokens.toLocaleString()} vs ${t.baseline_tokens.toLocaleString()} baseline</span>
+        <span class="badge">${esc(formatTokenPair(t.meko_tokens, t.baseline_tokens))}</span>
         ${t.promoted_memory_id ? `<span class="badge badge-hit">Promoted: ${esc(t.promoted_memory_id)}</span>` : ""}
       </div>
     </div>
@@ -466,7 +505,7 @@ function renderTicketDetail(t: TicketRecord, traces: DecisionTraceStep[]): strin
                 <span class="badge" style="margin-left:4px;">${esc(tr.action)}</span>
               </div>
               <div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);">
-                ${tr.meko_tool ? `MCP: ${esc(tr.meko_tool)} · ` : ""}${tr.tokens_used} tok · ${tr.latency_ms}ms
+                ${tr.meko_tool ? `MCP: ${esc(tr.meko_tool)} · ` : ""}${esc(formatTraceMetrics(tr.tokens_used, tr.latency_ms))}
               </div>
             </div>
             <div style="font-size:12.5px;">${esc(tr.reasoning)}</div>
@@ -573,6 +612,8 @@ function bindEvents(): void {
     state.busy = true;
     state.guidedStep = 0;
     state.supersedingMemoryId = null;
+    state.selectedTicketId = null;
+    state.selectedTraces = [];
     render();
     await api.resetDemo();
     await refreshAll();
@@ -604,7 +645,7 @@ function bindEvents(): void {
       await refreshAll(res.ticket.id);
       showToast(
         res.ticket.memory_hit
-          ? `MEMORY HIT! ${res.ticket.assigned_agent} resolved ${res.ticket.external_ref} in 1 step.`
+          ? `MEMORY HIT! ${res.ticket.assigned_agent} resolved ${res.ticket.external_ref} from shared memory.`
           : `COLD MISS on ${res.ticket.assigned_agent}. Review & promote fix to Meko.`
       );
     } catch (err) {
@@ -632,7 +673,7 @@ function bindEvents(): void {
         await refreshAll(res.ticket.id);
         showToast(
           res.ticket.memory_hit
-            ? `HIT! ${res.ticket.assigned_agent} recalled ${res.ticket.recalled_memory_id} in 1 step.`
+            ? `HIT! ${res.ticket.assigned_agent} recalled ${res.ticket.recalled_memory_id} from shared memory.`
             : `Cold incident created (${res.ticket.external_ref}) — ready for human approval.`
         );
       } catch (err) {

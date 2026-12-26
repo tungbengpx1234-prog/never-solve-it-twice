@@ -43,10 +43,10 @@ export interface TicketRecord {
   draft_resolution: string;
   draft_guardrails: string;
   final_response: string;
-  steps_taken: number;
-  baseline_tokens: number;
-  meko_tokens: number;
-  latency_ms: number;
+  steps_taken: number | null;
+  baseline_tokens: number | null;
+  meko_tokens: number | null;
+  latency_ms: number | null;
   approved_by: string | null;
   promoted_memory_id: string | null;
   created_at: string;
@@ -62,8 +62,8 @@ export interface DecisionTraceStep {
   meko_tool: string | null;
   reasoning: string;
   payload: Record<string, unknown>;
-  tokens_used: number;
-  latency_ms: number;
+  tokens_used: number | null;
+  latency_ms: number | null;
   created_at: string;
 }
 
@@ -167,12 +167,12 @@ export interface DeskMetrics {
   total_memory_reuses: number;
   cross_agent_reuses: number;
   repeat_escalation_rate_drop_pct: number;
-  avg_steps_cold: number;
-  avg_steps_hit: number;
-  total_baseline_tokens: number;
-  total_meko_tokens: number;
-  tokens_saved: number;
-  token_savings_pct: number;
+  avg_steps_cold: number | null;
+  avg_steps_hit: number | null;
+  total_baseline_tokens: number | null;
+  total_meko_tokens: number | null;
+  tokens_saved: number | null;
+  token_savings_pct: number | null;
   total_mcp_calls: number;
 }
 

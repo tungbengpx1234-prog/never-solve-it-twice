@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import type { Env } from "../worker/env.ts";
 import { handleApiRequest } from "../worker/index.ts";
 import { parseSsePayload, unwrapToolText } from "../worker/meko/protocol.ts";
@@ -13,11 +15,10 @@ import { computeHybridScore } from "../worker/meko/scoring.ts";
  */
 function createInMemoryD1(): D1Database {
   const sqlite = new DatabaseSync(":memory:");
-  const migrationSql = readFileSync(
-    new URL("../migrations/0001_init.sql", import.meta.url),
-    "utf8"
-  );
-  sqlite.exec(migrationSql);
+  const migrationsDir = fileURLToPath(new URL("../migrations/", import.meta.url));
+  for (const file of readdirSync(migrationsDir).filter((name) => name.endsWith(".sql")).sort()) {
+    sqlite.exec(readFileSync(join(migrationsDir, file), "utf8"));
+  }
 
   const makeStmt = (sql: string, params: unknown[] = []) => {
     const stmt = {
@@ -113,8 +114,17 @@ test("End-to-end flow: Cold MISS -> Human Approve & Promote -> Cross-Agent HIT -
 
   // 1. Cold incident hits billing-agent -> MISS
   const cold = await apiJson<{
-    ticket: { id: string; status: string; memory_hit: boolean; assigned_agent: string; steps_taken: number };
-    traces: Array<{ meko_tool: string | null }>;
+    ticket: {
+      id: string;
+      status: string;
+      memory_hit: boolean;
+      assigned_agent: string;
+      steps_taken: number | null;
+      baseline_tokens: number | null;
+      meko_tokens: number | null;
+      latency_ms: number | null;
+    };
+    traces: Array<{ meko_tool: string | null; tokens_used: number | null; latency_ms: number | null }>;
   }>(env, "/api/tickets", "POST", {
     title: "EU Visa/Mastercard checkout failing with 3DS timeout",
     description: "Customers in Germany get HTTP 504 during PSD2 3DS2 issuer verification.",
@@ -125,7 +135,11 @@ test("End-to-end flow: Cold MISS -> Human Approve & Promote -> Cross-Agent HIT -
   assert.equal(cold.data.ticket.memory_hit, false);
   assert.equal(cold.data.ticket.status, "awaiting_approval");
   assert.equal(cold.data.ticket.assigned_agent, "billing-agent");
-  assert.equal(cold.data.ticket.steps_taken, 4);
+  assert.equal(cold.data.ticket.steps_taken, null);
+  assert.equal(cold.data.ticket.baseline_tokens, null);
+  assert.equal(cold.data.ticket.meko_tokens, null);
+  assert.equal(cold.data.ticket.latency_ms, null);
+  assert.ok(cold.data.traces.every((tr) => tr.tokens_used === null && tr.latency_ms === null));
 
   // 2. Human operator approves & promotes verified fix to Meko Collective Memory
   const approved = await apiJson<{
@@ -150,7 +164,8 @@ test("End-to-end flow: Cold MISS -> Human Approve & Promote -> Cross-Agent HIT -
       assigned_agent: string;
       recalled_memory_id: string;
       recalled_from_agent: string;
-      steps_taken: number;
+      steps_taken: number | null;
+      meko_tokens: number | null;
     };
   }>(env, "/api/tickets", "POST", {
     title: "Checkout API 504 gateway timeout on EU card SCA retries",
@@ -164,7 +179,8 @@ test("End-to-end flow: Cold MISS -> Human Approve & Promote -> Cross-Agent HIT -
   assert.equal(repeat.data.ticket.assigned_agent, "infra-agent");
   assert.equal(repeat.data.ticket.recalled_from_agent, "billing-agent");
   assert.equal(repeat.data.ticket.recalled_memory_id, v1MemoryId);
-  assert.equal(repeat.data.ticket.steps_taken, 1);
+  assert.equal(repeat.data.ticket.steps_taken, null);
+  assert.equal(repeat.data.ticket.meko_tokens, null);
 
   // 4. Operator supersedes v1 fix with v2 permanent fix
   const sup = await apiJson<{
@@ -209,7 +225,10 @@ test("End-to-end flow: Cold MISS -> Human Approve & Promote -> Cross-Agent HIT -
       memory_hits: number;
       cross_agent_reuses: number;
       superseded_memories: number;
-      token_savings_pct: number;
+      token_savings_pct: number | null;
+      tokens_saved: number | null;
+      avg_steps_cold: number | null;
+      avg_steps_hit: number | null;
       total_mcp_calls: number;
     };
   }>(env, "/api/metrics");
@@ -217,7 +236,10 @@ test("End-to-end flow: Cold MISS -> Human Approve & Promote -> Cross-Agent HIT -
   assert.equal(metricsRes.data.metrics.memory_hits, 2);
   assert.equal(metricsRes.data.metrics.cross_agent_reuses, 2);
   assert.equal(metricsRes.data.metrics.superseded_memories, 1);
-  assert.ok(metricsRes.data.metrics.token_savings_pct >= 80);
+  assert.equal(metricsRes.data.metrics.token_savings_pct, null);
+  assert.equal(metricsRes.data.metrics.tokens_saved, null);
+  assert.equal(metricsRes.data.metrics.avg_steps_cold, null);
+  assert.equal(metricsRes.data.metrics.avg_steps_hit, null);
   assert.ok(metricsRes.data.metrics.total_mcp_calls >= 12);
 
   const logsRes = await apiJson<{ logs: Array<{ tool_name: string }> }>(env, "/api/mcp-logs");
@@ -229,10 +251,14 @@ test("End-to-end flow: Cold MISS -> Human Approve & Promote -> Cross-Agent HIT -
     "memory_promote",
     "memory_update",
     "conversation_add_message",
-    "track_token_usage",
   ]) {
     assert.ok(toolsCalled.has(requiredTool), `Expected Meko MCP tool ${requiredTool} in call log`);
   }
+  assert.equal(
+    toolsCalled.has("track_token_usage"),
+    false,
+    "track_token_usage must not be called with unmeasured token counts"
+  );
 
   const auditRes = await apiJson<{ artifact: { content_hash: string; filename: string } }>(
     env,

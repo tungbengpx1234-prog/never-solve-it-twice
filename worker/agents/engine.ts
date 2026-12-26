@@ -11,6 +11,12 @@ import { COLD_PLAYBOOKS } from "./scenarios.ts";
 
 const HIT_THRESHOLD = 0.56;
 
+function optionalNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
 export function classifyIncident(title: string, description: string): {
   incident_class: string;
   default_agent: AgentId;
@@ -82,10 +88,10 @@ export function rowToTicket(row: Record<string, unknown>): TicketRecord {
     draft_resolution: String(row.draft_resolution),
     draft_guardrails: String(row.draft_guardrails),
     final_response: String(row.final_response),
-    steps_taken: Number(row.steps_taken ?? 1),
-    baseline_tokens: Number(row.baseline_tokens ?? 14800),
-    meko_tokens: Number(row.meko_tokens ?? 1200),
-    latency_ms: Number(row.latency_ms ?? 120),
+    steps_taken: optionalNumber(row.steps_taken),
+    baseline_tokens: optionalNumber(row.baseline_tokens),
+    meko_tokens: optionalNumber(row.meko_tokens),
+    latency_ms: optionalNumber(row.latency_ms),
     approved_by: row.approved_by ? String(row.approved_by) : null,
     promoted_memory_id: row.promoted_memory_id ? String(row.promoted_memory_id) : null,
     created_at: String(row.created_at),
@@ -103,8 +109,8 @@ export function rowToTrace(row: Record<string, unknown>): DecisionTraceStep {
     meko_tool: row.meko_tool ? String(row.meko_tool) : null,
     reasoning: String(row.reasoning),
     payload: JSON.parse(String(row.payload_json || "{}")) as Record<string, unknown>,
-    tokens_used: Number(row.tokens_used ?? 0),
-    latency_ms: Number(row.latency_ms ?? 0),
+    tokens_used: optionalNumber(row.tokens_used),
+    latency_ms: optionalNumber(row.latency_ms),
     created_at: String(row.created_at),
   };
 }
@@ -150,7 +156,6 @@ export async function intakeTicket(
     force_agent?: AgentId;
   }
 ): Promise<{ ticket: TicketRecord; traces: DecisionTraceStep[] }> {
-  const t0 = Date.now();
   const ticketId = `tkt_${crypto.randomUUID().slice(0, 10)}`;
   const countRow = await db.prepare("SELECT COUNT(*) as c FROM tickets").first<{ c: number }>();
   const externalRef = `INC-${String((countRow?.c ?? 0) + 1041)}`;
@@ -188,8 +193,8 @@ export async function intakeTicket(
         routed_to: assignedAgent,
         conversation_id: conv.conversation_id,
       },
-      tokens_used: 310,
-      latency_ms: 28,
+      tokens_used: null,
+      latency_ms: null,
     })
   );
 
@@ -244,16 +249,13 @@ export async function intakeTicket(
         skipped_superseded: skippedSuperseded,
         kb_hits: searchRes.knowledge_base.map((k) => ({ title: k.title, score: k.score })),
       },
-      tokens_used: 440,
-      latency_ms: 42,
+      tokens_used: null,
+      latency_ms: null,
     })
   );
 
-  // Baseline context-stuffing cost (full ticket history + all runbooks + logs) vs Meko slice
-  const baselineTokens = 16400;
-
   if (bestActive) {
-    // RESOLVED IMMEDIATELY FROM SHARED MEMORY — 1 step, 0 repeat human work
+    // RESOLVED FROM SHARED MEMORY — 0 repeat human work
     await meko.recordMemoryReuse({
       memory_id: bestActive.memory_id,
       reused_by_agent: assignedAgent,
@@ -271,13 +273,12 @@ export async function intakeTicket(
     }`;
 
     const finalResponse = [
-      `Solved in 1 step from Meko Collective Memory (${bestActive.memory_id}, v${bestActive.version}) — 0 repeat human work.`,
+      `Solved from Meko Collective Memory (${bestActive.memory_id}, v${bestActive.version}) — 0 repeat human work.`,
       `Root Cause: ${bestActive.root_cause}`,
       `Applied Fix: ${bestActive.verified_resolution}`,
       `Guardrail Checked: ${bestActive.guardrails}`,
     ].join("\n\n");
 
-    const mekoTokens = 1180;
     await meko.conversationAddMessage({
       conversation_id: conv.conversation_id,
       agent_id: assignedAgent,
@@ -296,15 +297,6 @@ export async function intakeTicket(
       },
     });
 
-    await meko.trackTokenUsage({
-      conversation_id: conv.conversation_id,
-      agent_id: assignedAgent,
-      name: "shared_memory_resolution",
-      input_tokens: 890,
-      output_tokens: 290,
-      model: "meko-context-guided",
-    });
-
     traces.push(
       await addTraceStep(db, {
         ticket_id: ticketId,
@@ -312,18 +304,16 @@ export async function intakeTicket(
         agent_id: assignedAgent,
         action: "resolved_from_shared_memory",
         meko_tool: "conversation_add_message",
-        reasoning: `Resolved in 1 step without human escalation. Saved ${baselineTokens - mekoTokens} tokens (${Math.round(((baselineTokens - mekoTokens) / baselineTokens) * 100)}%) vs context-stuffing baseline.`,
+        reasoning: "Resolved from shared memory without human escalation. Token savings are not measured yet.",
         payload: {
           recalled_memory_id: bestActive.memory_id,
           cross_agent_transfer: isCrossAgent,
-          tokens_saved: baselineTokens - mekoTokens,
         },
-        tokens_used: 430,
-        latency_ms: 35,
+        tokens_used: null,
+        latency_ms: null,
       })
     );
 
-    const latencyMs = Math.max(45, Date.now() - t0);
     await db
       .prepare(
         `INSERT INTO tickets (
@@ -333,7 +323,7 @@ export async function intakeTicket(
           draft_root_cause, draft_resolution, draft_guardrails, final_response, steps_taken,
           baseline_tokens, meko_tokens, latency_ms, approved_by, promoted_memory_id,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'resolved_from_memory', ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL, NULL, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'resolved_from_memory', ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)`
       )
       .bind(
         ticketId,
@@ -354,9 +344,6 @@ export async function intakeTicket(
         bestActive.verified_resolution,
         bestActive.guardrails,
         finalResponse,
-        baselineTokens,
-        mekoTokens,
-        latencyMs,
         now,
         now
       )
@@ -372,7 +359,6 @@ export async function intakeTicket(
       guardrails: "Confirm idempotency and rollback path before applying to all tenants.",
     };
 
-    const mekoTokens = 3420;
     const draftSummary = `Cold incident — no verified shared memory found. Drafted diagnosis from KB runbook; awaiting human operator review & promotion to Meko Collective Memory.`;
 
     await meko.conversationAddMessage({
@@ -390,15 +376,6 @@ export async function intakeTicket(
       metadata: { memory_hit: false, incident_class: triage.incident_class },
     });
 
-    await meko.trackTokenUsage({
-      conversation_id: conv.conversation_id,
-      agent_id: assignedAgent,
-      name: "cold_incident_diagnosis",
-      input_tokens: 2640,
-      output_tokens: 780,
-      model: "meko-context-guided",
-    });
-
     traces.push(
       await addTraceStep(db, {
         ticket_id: ticketId,
@@ -411,12 +388,11 @@ export async function intakeTicket(
           kb_docs_consulted: searchRes.knowledge_base.map((d) => d.doc_id),
           awaiting_human_approval: true,
         },
-        tokens_used: 2670,
-        latency_ms: 95,
+        tokens_used: null,
+        latency_ms: null,
       })
     );
 
-    const latencyMs = Math.max(95, Date.now() - t0);
     await db
       .prepare(
         `INSERT INTO tickets (
@@ -426,7 +402,7 @@ export async function intakeTicket(
           draft_root_cause, draft_resolution, draft_guardrails, final_response, steps_taken,
           baseline_tokens, meko_tokens, latency_ms, approved_by, promoted_memory_id,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_approval', ?, 0, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, 4, ?, ?, ?, NULL, NULL, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_approval', ?, 0, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)`
       )
       .bind(
         ticketId,
@@ -444,9 +420,6 @@ export async function intakeTicket(
         playbook.resolution,
         playbook.guardrails,
         draftSummary,
-        baselineTokens,
-        mekoTokens,
-        latencyMs,
         now,
         now
       )
@@ -546,8 +519,8 @@ export async function approveAndPromoteTicket(
       approved_by: approver,
       destination: "collective_memory",
     },
-    tokens_used: 0,
-    latency_ms: 22,
+    tokens_used: null,
+    latency_ms: null,
   });
 
   const now = new Date().toISOString();
@@ -658,12 +631,9 @@ export async function getDeskMetrics(
   meko: LoggedMekoService
 ): Promise<DeskMetrics> {
   const [ticketsRes, memRes, logCount] = await Promise.all([
-    db.prepare("SELECT status, memory_hit, steps_taken, baseline_tokens, meko_tokens FROM tickets").all<{
+    db.prepare("SELECT status, memory_hit FROM tickets").all<{
       status: string;
       memory_hit: number;
-      steps_taken: number;
-      baseline_tokens: number;
-      meko_tokens: number;
     }>(),
     db.prepare("SELECT status, promoted, reuse_count, cross_agent_reuse_count FROM meko_memories").all<{
       status: string;
@@ -681,24 +651,6 @@ export async function getDeskMetrics(
   const memoryHits = tickets.filter((t) => t.memory_hit === 1).length;
   const coldMisses = totalTickets - memoryHits;
   const awaitingApproval = tickets.filter((t) => t.status === "awaiting_approval").length;
-
-  const coldTickets = tickets.filter((t) => t.memory_hit === 0);
-  const hitTickets = tickets.filter((t) => t.memory_hit === 1);
-
-  const avgStepsCold =
-    coldTickets.length > 0
-      ? Number((coldTickets.reduce((a, b) => a + b.steps_taken, 0) / coldTickets.length).toFixed(1))
-      : 0;
-  const avgStepsHit =
-    hitTickets.length > 0
-      ? Number((hitTickets.reduce((a, b) => a + b.steps_taken, 0) / hitTickets.length).toFixed(1))
-      : 0;
-
-  const totalBaselineTokens = tickets.reduce((a, b) => a + b.baseline_tokens, 0);
-  const totalMekoTokens = tickets.reduce((a, b) => a + b.meko_tokens, 0);
-  const tokensSaved = Math.max(0, totalBaselineTokens - totalMekoTokens);
-  const tokenSavingsPct =
-    totalBaselineTokens > 0 ? Math.round((tokensSaved / totalBaselineTokens) * 100) : 0;
 
   const activeMemories = mems.filter((m) => m.status === "active").length;
   const promotedMemories = mems.filter((m) => m.status === "active" && m.promoted === 1).length;
@@ -724,12 +676,12 @@ export async function getDeskMetrics(
     total_memory_reuses: totalReuses,
     cross_agent_reuses: crossAgentReuses,
     repeat_escalation_rate_drop_pct: repeatDropPct,
-    avg_steps_cold: avgStepsCold,
-    avg_steps_hit: avgStepsHit,
-    total_baseline_tokens: totalBaselineTokens,
-    total_meko_tokens: totalMekoTokens,
-    tokens_saved: tokensSaved,
-    token_savings_pct: tokenSavingsPct,
+    avg_steps_cold: null,
+    avg_steps_hit: null,
+    total_baseline_tokens: null,
+    total_meko_tokens: null,
+    tokens_saved: null,
+    token_savings_pct: null,
     total_mcp_calls: logCount?.c ?? 0,
   };
 }

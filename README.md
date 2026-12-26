@@ -43,7 +43,7 @@ The Worker implements Meko's exact Streamable HTTP MCP JSON-RPC 2.0 lifecycle (`
 | `memory_update` | Marks outdated workarounds `status: superseded` with `superseded_by_memory_id` and `supersede_reason` so agents never repeat stale fixes. |
 | `memory_get_all` | Powers the live **Meko Shared Memory Inspector** panel. |
 | `conversation_add_message` | Saves agent turns with `reasoning` and `plan` arrays for Meko decision traces. |
-| `track_token_usage` | Attributes per-turn token counts to compare Meko retrieval vs context-stuffing baselines. |
+| `track_token_usage` | Implemented in the Meko client, but **not called yet**. Token counts are not measured, so fabricated usage is never sent to Meko. |
 | `artifact_put` | Exports SHA-256 content-addressed Markdown audit reports (`collective-memory-audit.md`). |
 | `selflearning_status` | Surfaces low-match cold queries as actionable context-improvement to-dos. |
 
@@ -54,9 +54,11 @@ The Worker implements Meko's exact Streamable HTTP MCP JSON-RPC 2.0 lifecycle (`
 1. Click **▶ Run Guided 3-Step Demo** in the top bar:
    - **Step 1 (Cold Incident):** Ticket arrives on `web-chat` → `triage-agent` routes to `billing-agent` → `context_search` returns **MISS** → drafts diagnosis & escalates.
    - **Step 2 (Human-in-the-Loop Promotion):** Operator approves fix → calls `memory_add` + `memory_promote` into Meko Collective Memory.
-   - **Step 3 (Cross-Agent Recall HIT):** Related incident arrives on `slack-alert` → routed to `infra-agent` (a **different** agent!) → `context_search` returns **HIT** → resolves in **1 step** with recalled memory card, provenance, similarity score, and **0 repeat human work**.
+   - **Step 3 (Cross-Agent Recall HIT):** Related incident arrives on `slack-alert` → routed to `infra-agent` (a **different** agent!) → `context_search` returns **HIT** → resolves from recalled memory with the memory card, provenance, similarity score, and **0 repeat human work**.
 2. Click **Supersede / Update Fix** on any memory card in the right-hand **Meko Inspector** to invalidate v1 and promote v2 — subsequent tickets automatically recall v2 and display v1 in the **Stale Workaround Prevented** notice.
 3. Switch to the **MCP Call Log** tab in the inspector to view every live Meko JSON-RPC `tools/call` invocation with arguments and latency.
+
+Token counts, token-savings percentages, agent step counts, and agent latencies are **not measured yet**. The UI, API, and audit report show that status instead of placeholder numbers.
 
 ---
 

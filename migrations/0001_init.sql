@@ -21,10 +21,10 @@ CREATE TABLE IF NOT EXISTS tickets (
   draft_resolution TEXT NOT NULL,
   draft_guardrails TEXT NOT NULL,
   final_response TEXT NOT NULL,
-  steps_taken INTEGER NOT NULL,
-  baseline_tokens INTEGER NOT NULL,
-  meko_tokens INTEGER NOT NULL,
-  latency_ms INTEGER NOT NULL,
+  steps_taken INTEGER,
+  baseline_tokens INTEGER,
+  meko_tokens INTEGER,
+  latency_ms INTEGER,
   approved_by TEXT,
   promoted_memory_id TEXT,
   created_at TEXT NOT NULL,
@@ -40,8 +40,8 @@ CREATE TABLE IF NOT EXISTS decision_traces (
   meko_tool TEXT,
   reasoning TEXT NOT NULL,
   payload_json TEXT NOT NULL DEFAULT '{}',
-  tokens_used INTEGER NOT NULL DEFAULT 0,
-  latency_ms INTEGER NOT NULL DEFAULT 0,
+  tokens_used INTEGER,
+  latency_ms INTEGER,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_traces_ticket ON decision_traces(ticket_id, step_index);

@@ -141,7 +141,7 @@ export const DEMO_SCENARIOS: DemoScenario[] = [
     channel: "slack-alert",
     customer_tier: "enterprise",
     suggested_agent: "infra-agent",
-    hint: "Hits Infra Agent on a different channel -> recalls Billing Agent's promoted Meko memory in 1 step!",
+    hint: "Hits Infra Agent on a different channel -> recalls Billing Agent's promoted Meko memory.",
   },
   {
     id: "webhook-dup-cold",

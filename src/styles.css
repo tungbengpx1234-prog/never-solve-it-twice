@@ -213,6 +213,8 @@ button:disabled {
   font-size: 21px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
 }
 
 .metric-sub {

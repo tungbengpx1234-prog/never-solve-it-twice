@@ -191,8 +191,8 @@ export async function handleApiRequest(request: Request, env: Env): Promise<Resp
         "## Metrics",
         `- Total tickets: ${metrics.total_tickets} (Hits: ${metrics.memory_hits}, Cold misses: ${metrics.cold_misses})`,
         `- Cross-agent memory reuses: ${metrics.cross_agent_reuses}`,
-        `- Token savings: ${metrics.tokens_saved} tokens (${metrics.token_savings_pct}%)`,
-        `- Avg steps: Cold ${metrics.avg_steps_cold} vs Hit ${metrics.avg_steps_hit}`,
+        `- Token savings: not measured yet`,
+        `- Avg steps: not measured yet`,
         "",
         "## Collective Memories",
         ...memories.map(
